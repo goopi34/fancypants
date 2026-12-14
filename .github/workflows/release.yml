@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# GitHub runners ship both docker and podman; podman there is rootless, which
+# breaks host ownership of files written by build containers. Pin docker.
+env:
+  CONTAINER: docker
+  RUST_VERSION: "1.100.1"
+  TAURI_CLI_VERSION: "2.12.4"
+  ANDROID_NDK_VERSION: "28.2.13676358"
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set version and reproducible-build timestamp
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Install pinned Android, Java 21, and Rust toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-21-jdk-headless
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          cargo "+$RUST_VERSION" install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+
+      - name: Build deterministic unsigned Android APK
+        working-directory: app/src-tauri
+        run: |
+          FANCYPANTS_VERSION="$VERSION" RUSTUP_TOOLCHAIN="$RUST_VERSION" ./mobile/build-apk.sh
+
+      - name: Sign Android release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ]; then
+            echo "ERROR: Missing ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, or ANDROID_KEY_ALIAS repository secret." >&2
+            exit 1
+          fi
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          KEYSTORE_FILE="$(mktemp)"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          UNSIGNED_APK="app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
+          test -f "$UNSIGNED_APK"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$UNSIGNED_APK"
+          mkdir -p dist
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --alignment-preserved \
+            --v1-signing-enabled false \
+            --ks "$KEYSTORE_FILE" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASS \
+            --out "dist/fancypants-${VERSION}-android-arm64.apk" \
+            "$UNSIGNED_APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "dist/fancypants-${VERSION}-android-arm64.apk"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-dist
+          path: dist/*.apk
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows App & CLI
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set version from tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Build Windows CLI and GUI App
+        shell: bash
+        run: |
+          FANCYPANTS_VERSION="$VERSION" cargo build --release --manifest-path middleware/Cargo.toml
+          FANCYPANTS_VERSION="$VERSION" cargo build --release --manifest-path app/src-tauri/Cargo.toml
+          staging="fancypants-${VERSION}-windows-x86_64"
+          mkdir -p "dist/$staging"
+          cp middleware/target/release/fancypants.exe "dist/$staging/"
+          cp app/src-tauri/target/release/fancypants-app.exe "dist/$staging/"
+          cp config.toml README.md LICENSE "dist/$staging/"
+          cp -r docs "dist/$staging/docs"
+          (cd dist && 7z a -tzip "${staging}.zip" "$staging")
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dist
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Build & Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create GitHub Release and upload release assets
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: make test
+
+      - name: Build firmware
+        run: make firmware VERSION="$VERSION"
+
+      - name: Build middleware CLI
+        run: make middleware VERSION="$VERSION"
+
+      - name: Build Linux GUI App (binary, .deb, .rpm, and .AppImage)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libdbus-1-dev pkg-config libudev-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf desktop-file-utils
+          cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          cd app/src-tauri
+          # Update version in tauri.conf.json to match release tag
+          python3 -c '
+          import json, os, pathlib
+          p = pathlib.Path("tauri.conf.json")
+          cfg = json.loads(p.read_text())
+          cfg["version"] = os.environ["VERSION"]
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
+          NO_STRIP=true FANCYPANTS_VERSION="$VERSION" cargo tauri build --bundles deb,rpm,appimage
+          mkdir -p ../../build/app ../../dist
+          cp target/release/fancypants-app ../../build/app/fancypants-app
+          DEB=$(find target/release/bundle/deb -name "*.deb" | head -1)
+          RPM=$(find target/release/bundle/rpm -name "*.rpm" | head -1)
+          APPIMAGE=$(find target/release/bundle/appimage -name "*.AppImage" | head -1)
+          cp "$DEB" "../../dist/fancypants-${VERSION}-linux-amd64.deb"
+          cp "$RPM" "../../dist/fancypants-${VERSION}-linux-x86_64.rpm"
+          cp "$APPIMAGE" "../../dist/fancypants-${VERSION}-linux-x86_64.AppImage"
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-dist
+          path: dist
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dist
+          path: dist
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          # Firmware: a bare UF2, ready to drag onto the FTHR840BOOT drive
+          cp build/firmware/zephyr.uf2 "dist/fancypants-nrf52-${VERSION}.uf2"
+          # Linux bundle: CLI + Tauri GUI binary + documented sample config
+          staging="fancypants-${VERSION}-linux-x86_64"
+          mkdir "dist/$staging"
+          cp build/middleware/fancypants "dist/$staging/"
+          cp build/app/fancypants-app "dist/$staging/"
+          cp config.toml README.md LICENSE "dist/$staging/"
+          cp -r docs "dist/$staging/docs"
+          tar -C dist -czf "dist/$staging.tar.gz" "$staging"
+          rm -r "dist/$staging"
+          # F-Droid HTTP update check manifest (versionName + computed integer versionCode)
+          python3 -c '
+          import os, pathlib, re
+          ver = os.environ["VERSION"]
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", ver)
+          if not m:
+              raise SystemExit(f"ERROR: Could not parse SemVer from VERSION={ver!r}")
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          vercode = major * 1000000 + minor * 1000 + patch
+          pathlib.Path("dist/version.txt").write_text(f"versionName={ver}\nversionCode={vercode}\n")
+          '
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes dist/*.uf2 dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.AppImage dist/*.zip dist/*.apk dist/version.txt
+

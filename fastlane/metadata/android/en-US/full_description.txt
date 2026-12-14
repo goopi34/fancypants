@@ -1,0 +1,17 @@
+<p>Fancypants turns a wearable Bluetooth range sensor into a hands-free controller for Buttplug-compatible devices. Move your hand closer to the sensor for more intensity, move it farther away for less, or map movement speed to output instead.</p>
+
+<p>The app requires the open-source Fancypants sensor hardware: an Adafruit Feather nRF52840 with a VL53L0X time-of-flight sensor running the companion firmware.</p>
+
+<p>Features include:</p>
+<ul>
+<li>Direct Bluetooth Low Energy control with the built-in standalone engine</li>
+<li>Optional connection through Intiface Central over WebSocket</li>
+<li>Proximity and movement-speed mapping modes</li>
+<li>Adjustable range, deadzone, smoothing, and intensity limits</li>
+<li>Independent mappings for multiple devices and actuators</li>
+<li>Constant and pulsed output patterns</li>
+<li>Live configuration changes without disconnecting an active session</li>
+<li>Foreground BLE operation on Android</li>
+</ul>
+
+<p>Fancypants was created to provide a private, customizable, open-source bridge between purpose-built wearable sensor hardware and the broad ecosystem of Buttplug-compatible devices. Unlike a general remote control, it converts physical proximity or movement directly into continuously mapped output and can run entirely on-device without an external server.</p>

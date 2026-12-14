@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# GitHub runners ship both docker and podman; podman there is rootless, which
+# breaks host ownership of files written by build containers. Pin docker.
+env:
+  CONTAINER: docker
+  RUST_VERSION: "1.100.1"
+  TAURI_CLI_VERSION: "2.12.4"
+  ANDROID_NDK_VERSION: "28.2.13676358"
+
+jobs:
+  zizmor:
+    name: Zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        with:
+          advanced-security: false
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint middleware and firmware
+        run: make lint
+
+  coverage:
+    name: Test & Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run tests and coverage
+        run: make coverage
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: build/coverage/html/
+          if-no-files-found: error
+
+  firmware:
+    name: Build Firmware
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build firmware UF2
+        run: make firmware
+
+  app:
+    name: Build Linux GUI Bundles (.deb, .rpm, .AppImage)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build Tauri Linux GUI bundles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libdbus-1-dev pkg-config libudev-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf desktop-file-utils
+          cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          cd app/src-tauri
+          VERSION=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            VERSION="0.0.0"
+          fi
+          NO_STRIP=true FANCYPANTS_VERSION="$VERSION" cargo tauri build --config "{\"version\":\"$VERSION\"}" --bundles deb,rpm,appimage
+          test -n "$(find target/release/bundle/deb -name '*.deb' | head -1)"
+          test -n "$(find target/release/bundle/rpm -name '*.rpm' | head -1)"
+          test -n "$(find target/release/bundle/appimage -name '*.AppImage' | head -1)"
+
+  windows:
+    name: Build Windows App & CLI
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Windows CLI and GUI App
+        shell: bash
+        run: |
+          cargo build --release --manifest-path middleware/Cargo.toml
+          cargo build --release --manifest-path app/src-tauri/Cargo.toml
+          test -f middleware/target/release/fancypants.exe
+          test -f app/src-tauri/target/release/fancypants-app.exe
+
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set reproducible-build timestamp
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Install pinned Android, Java 21, and Rust toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-21-jdk-headless
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          cargo "+$RUST_VERSION" install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+      - name: Build deterministic unsigned Android APK
+        working-directory: app/src-tauri
+        run: |
+          RUSTUP_TOOLCHAIN="$RUST_VERSION" ./mobile/build-apk.sh
+          APK="gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
+          test -f "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$APK"
+
+
+

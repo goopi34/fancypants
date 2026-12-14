@@ -1,0 +1,1 @@
+Turn a BLE range sensor into a proximity and motion controller
